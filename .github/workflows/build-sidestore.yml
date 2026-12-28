@@ -1,0 +1,64 @@
+name: Build SideStore only (Xcode 26)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SIDESTORE_COMMIT: 6c257acf15ef95a47759aaf4ff73819d5305d03a
+  DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch SideStore and apply the patch
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          git clone https://github.com/LiveContainer/SideStore.git work/SideStore
+          git -C work/SideStore checkout "$SIDESTORE_COMMIT"
+          git -C work/SideStore submodule update --init --recursive
+          git -C work/SideStore/Dependencies/SideSign apply --verbose "$PWD/patches/sidesign-signin.patch"
+
+      - name: Install ldid
+        run: brew list ldid >/dev/null 2>&1 || brew install ldid
+
+      - name: Build SideStore
+        working-directory: work/SideStore
+        run: |
+          set -euo pipefail
+          make -B build > "$RUNNER_TEMP/sidestore.log" 2>&1 || { grep -nE "error:" "$RUNNER_TEMP/sidestore.log" | head -40; tail -40 "$RUNNER_TEMP/sidestore.log"; exit 1; }
+          make fakesign
+          make ipa
+
+      - name: Check the finished app
+        working-directory: work/SideStore
+        run: |
+          set -euo pipefail
+          unzip -q SideStore.ipa -d "$RUNNER_TEMP/check"
+          app="$RUNNER_TEMP/check/Payload/SideStore.app"
+          test -f "$app/SideBackup.ipa"
+          test -f "$app/PlugIns/AltWidgetExtension.appex/AltWidgetExtension"
+          for h in X-Apple-Client-App-Name X-Apple-I-Client-Bundle-Id; do
+            grep -aq "$h" "$app/SideStore" || { echo "sign-in fix missing: $h"; exit 1; }
+          done
+          echo "OK: SideStore has the sign-in fix"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-fixed
+          path: work/SideStore/SideStore.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
