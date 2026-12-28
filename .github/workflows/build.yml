@@ -1,0 +1,88 @@
+name: Build LiveContainer with the sign-in fix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Exact upstream versions the patches were made for.
+  LIVECONTAINER_COMMIT: 527ea7ec64b4a2ac9de4016cc7d20969a32e81f1
+  SIDESTORE_COMMIT: 6c257acf15ef95a47759aaf4ff73819d5305d03a
+  DYLIBIFY_SHA256: 6d23f6a2fc4d8442f87caa1161aebe6ecaafd0e8c41ce205da007efb04fc82c7
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the original projects
+        run: |
+          set -euo pipefail
+          git clone https://github.com/LiveContainer/SideStore.git work/SideStore
+          git -C work/SideStore checkout "$SIDESTORE_COMMIT"
+          git -C work/SideStore submodule update --init --recursive
+          git clone https://github.com/LiveContainer/LiveContainer.git work/LiveContainer
+          git -C work/LiveContainer checkout "$LIVECONTAINER_COMMIT"
+          git -C work/LiveContainer submodule update --init --recursive
+
+      - name: Apply the patches
+        run: |
+          set -euo pipefail
+          git -C work/SideStore/Dependencies/SideSign apply --verbose "$PWD/patches/sidesign-signin.patch"
+          git -C work/LiveContainer apply --verbose "$PWD/patches/livecontainer-bundle.patch"
+
+      - name: Install ldid
+        run: brew list ldid >/dev/null 2>&1 || brew install ldid
+
+      - name: Build SideStore
+        working-directory: work/SideStore
+        run: |
+          set -euo pipefail
+          make -B build > "$RUNNER_TEMP/sidestore.log" 2>&1 || { grep -nE "error:" "$RUNNER_TEMP/sidestore.log" | head -40; tail -40 "$RUNNER_TEMP/sidestore.log"; exit 1; }
+          make fakesign
+          make ipa
+          cp SideStore.ipa "$RUNNER_TEMP/SideStore.ipa"
+
+      - name: Build LiveContainer
+        working-directory: work/LiveContainer
+        run: |
+          set -euo pipefail
+          xcodebuild archive -archivePath archive -scheme LiveContainer \
+            -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 \
+            -configuration Release > "$RUNNER_TEMP/livecontainer.log" 2>&1 \
+            || { grep -nE "error:" "$RUNNER_TEMP/livecontainer.log" | head -40; tail -40 "$RUNNER_TEMP/livecontainer.log"; exit 1; }
+
+      - name: Put them together
+        working-directory: work/LiveContainer
+        env:
+          archive_path: archive
+          scheme: LiveContainer
+          SIDESTORE_IPA: ${{ runner.temp }}/SideStore.ipa
+        run: sh .github/build_github.sh
+
+      - name: Check the finished app
+        run: python3 check_ipa.py "work/LiveContainer/LiveContainer+SideStore.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveContainer-SideStore-fixed
+          path: work/LiveContainer/LiveContainer+SideStore.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-fixed
+          path: ${{ runner.temp }}/SideStore.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
